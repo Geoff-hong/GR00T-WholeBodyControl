@@ -29,7 +29,8 @@ class ManagerEnvWrapper:
         env.wrapper = self
         self.env = env
         self.config = OmegaConf.create(config)
-        self.device = env.device
+        # env may be wrapped by gym.wrappers.RecordVideo which doesn't forward .device
+        self.device = env.unwrapped.device if hasattr(env, "unwrapped") else env.device
         self.viewer_focused = True
         self.is_manager_env = True
         if hasattr(self.env, "num_envs"):
@@ -976,9 +977,9 @@ class ManagerEnvWrapper:
 
     def get_env_data(self, key):
         if key == "ref_body_pos_extend":
-            return self.motion_command.robot_body_pos_w
-        elif key == "rigid_body_pos_extend":
             return self.motion_command.body_pos_w
+        elif key == "rigid_body_pos_extend":
+            return self.motion_command.robot_body_pos_w
         else:
             return self.env.get_env_data(key)
 

@@ -1281,6 +1281,25 @@ class TrackingCommand(CommandTerm):
         )
         return root_quat_z_up
 
+    def _apply_smpl_ytoz_up_by_motion(
+        self, root_quat: torch.Tensor, motion_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply SMPL Y-up conversion only for motions whose metadata requires it."""
+        root_shape = root_quat.shape
+        root_quat_flat = root_quat.reshape(-1, 4)
+        y_up_flags = self.motion_lib.get_smpl_y_up(motion_ids.reshape(-1)).to(root_quat.device)
+
+        if y_up_flags.numel() != root_quat_flat.shape[0]:
+            raise RuntimeError(
+                "SMPL convention flag count does not match root quaternion count: "
+                f"{y_up_flags.numel()} vs {root_quat_flat.shape[0]}"
+            )
+
+        if y_up_flags.any():
+            converted = self.smpl_root_ytoz_up(root_quat_flat)
+            root_quat_flat = torch.where(y_up_flags[:, None], converted, root_quat_flat)
+        return root_quat_flat.view(root_shape)
+
     @property
     def smpl_pose_noheading(self) -> torch.Tensor:
         """Return SMPL pose with root heading removed (preserving pitch/roll).
@@ -1295,8 +1314,7 @@ class TrackingCommand(CommandTerm):
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
         root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            root_quat = self.smpl_root_ytoz_up(root_quat)
+        root_quat = self._apply_smpl_ytoz_up_by_motion(root_quat, self.motion_ids)
         root_quat = rotations.remove_smpl_base_rot(root_quat, w_last=False)
         root_heading_inv = rotations.calc_heading_quat_inv(root_quat, w_last=False)
         root_quat_noheading = rotations.quat_mul(root_heading_inv, root_quat, w_last=False)
@@ -1316,8 +1334,7 @@ class TrackingCommand(CommandTerm):
             self.motion_ids, self.motion_start_time_steps + self.time_steps
         )
         root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            root_quat = self.smpl_root_ytoz_up(root_quat)
+        root_quat = self._apply_smpl_ytoz_up_by_motion(root_quat, self.motion_ids)
         root_quat = rotations.remove_smpl_base_rot(root_quat, w_last=False)
         return root_quat
 
@@ -1332,8 +1349,7 @@ class TrackingCommand(CommandTerm):
             self.smpl_future_motion_ids, self.smpl_future_time_steps
         )
         root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            root_quat = self.smpl_root_ytoz_up(root_quat)
+        root_quat = self._apply_smpl_ytoz_up_by_motion(root_quat, self.smpl_future_motion_ids)
         root_quat = rotations.remove_smpl_base_rot(root_quat, w_last=False).view(
             self.num_envs, self.smpl_num_future_frames, 4
         )
@@ -1353,8 +1369,7 @@ class TrackingCommand(CommandTerm):
             self.smpl_future_motion_ids, self.smpl_future_time_steps
         )
         root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            root_quat = self.smpl_root_ytoz_up(root_quat)
+        root_quat = self._apply_smpl_ytoz_up_by_motion(root_quat, self.smpl_future_motion_ids)
         root_quat = rotations.remove_smpl_base_rot(root_quat, w_last=False)
         root_rot_dif = quat_mul(
             quat_inv(
@@ -1383,8 +1398,9 @@ class TrackingCommand(CommandTerm):
             self.smpl_future_motion_ids, self.smpl_future_time_steps
         )
         smpl_root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            smpl_root_quat = self.smpl_root_ytoz_up(smpl_root_quat)
+        smpl_root_quat = self._apply_smpl_ytoz_up_by_motion(
+            smpl_root_quat, self.smpl_future_motion_ids
+        )
         smpl_root_quat = rotations.remove_smpl_base_rot(smpl_root_quat, w_last=False)
         smpl_root_quat = smpl_root_quat.view(self.num_envs, self.smpl_num_future_frames, 4)
         ref_first_heading = torch_transform.get_heading_q(smpl_root_quat[:, 0, :])
@@ -1414,8 +1430,7 @@ class TrackingCommand(CommandTerm):
             self.smpl_future_motion_ids, self.smpl_future_time_steps
         )
         root_quat = torch_transform.angle_axis_to_quaternion(smpl_pose[..., :3]).view(-1, 4)
-        if self.motion_lib.smpl_y_up:
-            root_quat = self.smpl_root_ytoz_up(root_quat)
+        root_quat = self._apply_smpl_ytoz_up_by_motion(root_quat, self.smpl_future_motion_ids)
         root_quat = rotations.remove_smpl_base_rot(root_quat, w_last=False)
         root_rot_dif = quat_mul(
             quat_inv(

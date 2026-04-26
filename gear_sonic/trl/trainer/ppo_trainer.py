@@ -2001,6 +2001,18 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         else:
             self.env.set_is_evaluating(is_evaluating=False, log_info=False)
 
+    @staticmethod
+    def _make_log_value_safe(value):
+        """Convert tensors to detached CPU values before retaining them in log history."""
+        if torch.is_tensor(value):
+            value = value.detach().cpu()
+            if value.numel() == 1:
+                return value.item()
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
+
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         """
         Log `logs` on the various objects watching training.
@@ -2022,6 +2034,7 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
                     "train", start_time, num_tokens=self.state.num_input_tokens_seen
                 )
 
+        logs = {key: self._make_log_value_safe(value) for key, value in logs.items()}
         output = {**logs, **{"step": self.state.global_step}}  # noqa: PIE800
         self.state.log_history.append(output)
 

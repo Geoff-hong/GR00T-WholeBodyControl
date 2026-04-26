@@ -2,6 +2,7 @@ from datetime import datetime
 import gc
 import json
 import os
+import pickle
 import time
 
 import numpy as np
@@ -153,6 +154,39 @@ class ImEvalCallback(TrainerCallback):
             if self.log_keys is not None:
                 metrics_json["log_keys"] = self.log_keys
             json.dump(metrics_json, f, indent=4)
+
+    def save_render_debug_payload(
+        self,
+        *,
+        body_names,
+        motion_keys,
+        terminated,
+        progress,
+        pred_pos_all,
+        gt_pos_all,
+    ):
+        if self.output_dir is None:
+            return
+
+        os.makedirs(self.output_dir, exist_ok=True)
+        step_dt = getattr(self.env, "step_dt", None)
+        if step_dt is None and hasattr(self.env, "env"):
+            step_dt = getattr(self.env.env, "step_dt", None)
+        if step_dt is None:
+            step_dt = 0.02
+        payload = {
+            "body_names": list(body_names),
+            "motion_keys": list(motion_keys),
+            "terminated": np.asarray(terminated).tolist(),
+            "progress": np.asarray(progress).tolist(),
+            "pred_pos_all": pred_pos_all,
+            "gt_pos_all": gt_pos_all,
+            "fps": 1.0 / float(step_dt),
+        }
+        payload_path = os.path.join(self.output_dir, "render_debug.pkl")
+        with open(payload_path, "wb") as f:
+            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+        print(f"Saving render_debug payload to {payload_path}")
 
     @torch.no_grad()
     def evaluate_policy(self):
@@ -501,6 +535,24 @@ class ImEvalCallback(TrainerCallback):
 
             if self.env_eval_loop_idx >= self.num_total_env_eval_loops:
                 if self.render_only:
+                    if hasattr(self.env, "motion_command"):
+                        body_names = self.env.motion_command.cmd_body_names
+                    else:
+                        body_names = [str(i) for i in range(all_body_pos_pred[0].shape[1])]
+                    motion_keys = self.env._motion_lib._motion_data_keys[env_motion_ids.cpu().numpy()]
+                    self.save_render_debug_payload(
+                        body_names=body_names,
+                        motion_keys=motion_keys,
+                        terminated=self.terminate_state.cpu().numpy(),
+                        progress=(
+                            self.progress_state
+                            / self.env._motion_lib.get_motion_num_steps(self.env.motion_ids)
+                        )
+                        .cpu()
+                        .numpy(),
+                        pred_pos_all=all_body_pos_pred,
+                        gt_pos_all=all_body_pos_gt,
+                    )
                     print("Rendering only. Reached the end of the evaluation loop.")
                     self.env.end_render_results()
                     actor_state["end_eval"] = True

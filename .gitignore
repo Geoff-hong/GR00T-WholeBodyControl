@@ -205,8 +205,17 @@ teleop_vids/
 *.code-workspace
 # Motion data (large local datasets, not tracked in git)
 data/motion_lib_bones_seed
+bones-seed/
+
+# Local prompts and generated reports/logs from Codex runs
+prompt/
+reports/
+logs_manual/
+profiling_logs/
 
 # Training output logs
+logs/
+logs_finetune/
 logs_rl/
 logs_eval/
 

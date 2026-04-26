@@ -1,6 +1,7 @@
 import enum
 import gc
 import glob
+import json
 import os
 import os.path as osp
 from pathlib import Path
@@ -19,6 +20,7 @@ import torch.multiprocessing as mp
 
 from gear_sonic.isaac_utils import rotations
 from gear_sonic.trl.utils import common
+from gear_sonic.trl.utils import torch_transform
 from gear_sonic.utils.motion_lib import skeleton
 
 
@@ -216,6 +218,251 @@ def interpolate_contact_center(
 
 
 class MotionLibBase:
+    @staticmethod
+    def _coerce_optional_bool(value):
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (np.bool_,)):
+            return bool(value)
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in {"1", "true", "yes", "y"}:
+                return True
+            if lowered in {"0", "false", "no", "n"}:
+                return False
+        return None
+
+    @staticmethod
+    def _json_metadata_candidates(smpl_motion_file):
+        if smpl_motion_file is None or smpl_motion_file in ("dummy", "zeros"):
+            return []
+        if isinstance(smpl_motion_file, (list, tuple)):
+            candidates = []
+            for path in smpl_motion_file:
+                candidates.extend(MotionLibBase._json_metadata_candidates(path))
+            return candidates
+        path = Path(smpl_motion_file)
+        dirs = [path.parent] if path.is_file() else [path]
+        if dirs[0].name == "smpl_filtered":
+            dirs.append(dirs[0].parent)
+        candidates = []
+        for directory in dirs:
+            candidates.extend(
+                [
+                    directory / "dataset_metadata.json",
+                    directory / "smpl_metadata.json",
+                    directory / "smpl_y_up_overrides.json",
+                ]
+            )
+        seen = set()
+        unique = []
+        for candidate in candidates:
+            if candidate not in seen:
+                unique.append(candidate)
+                seen.add(candidate)
+        return unique
+
+    @staticmethod
+    def _motion_metadata_candidates(motion_file):
+        if motion_file is None:
+            return []
+        if isinstance(motion_file, (list, tuple)):
+            candidates = []
+            for path in motion_file:
+                candidates.extend(MotionLibBase._motion_metadata_candidates(path))
+            return candidates
+        path = Path(motion_file)
+        dirs = [path.parent] if path.is_file() else [path]
+        if dirs[0].name in {"robot_filtered", "motion"}:
+            dirs.append(dirs[0].parent)
+        candidates = []
+        for directory in dirs:
+            candidates.extend(
+                [
+                    directory / "motion_sampling_weights.json",
+                    directory / "sampling_weights.json",
+                    directory / "dataset_metadata.json",
+                ]
+            )
+        seen = set()
+        unique = []
+        for candidate in candidates:
+            if candidate not in seen:
+                unique.append(candidate)
+                seen.add(candidate)
+        return unique
+
+    def _load_smpl_y_up_metadata(self, smpl_motion_file, default_smpl_y_up):
+        """Load optional SMPL convention metadata.
+
+        Supported JSON shapes:
+        - {"smpl_y_up": false} applies to all motions in this SMPL dataset.
+        - {"smpl_y_up_by_motion": {"motion_key": false}} overrides individual motions.
+        """
+        overrides = {}
+
+        cfg_overrides = self.m_cfg.get("smpl_y_up_by_motion", None)
+        if cfg_overrides is not None:
+            for key, value in dict(cfg_overrides).items():
+                coerced = self._coerce_optional_bool(value)
+                if coerced is not None:
+                    overrides[str(key)] = coerced
+
+        smpl_motion_files = (
+            list(smpl_motion_file)
+            if isinstance(smpl_motion_file, (list, tuple))
+            else [smpl_motion_file]
+        )
+        for smpl_file in smpl_motion_files:
+            if smpl_file is None or smpl_file in ("dummy", "zeros"):
+                continue
+            scoped_keys = self._motion_keys_under_path(smpl_file)
+            dataset_override = None
+            for candidate in self._json_metadata_candidates(smpl_file):
+                if not candidate.exists():
+                    continue
+                try:
+                    metadata = json.loads(candidate.read_text(encoding="utf-8"))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Could not read SMPL metadata {candidate}: {exc}")
+                    continue
+
+                coerced = self._coerce_optional_bool(metadata.get("smpl_y_up"))
+                if coerced is not None:
+                    dataset_override = coerced
+                    logger.info(
+                        f"Loaded SMPL dataset convention smpl_y_up={coerced} from {candidate}"
+                    )
+
+                by_motion = metadata.get("smpl_y_up_by_motion", {})
+                if isinstance(by_motion, dict):
+                    for key, value in by_motion.items():
+                        coerced = self._coerce_optional_bool(value)
+                        if coerced is not None:
+                            overrides[str(key)] = coerced
+
+            if dataset_override is not None:
+                for key in self._motion_data_keys:
+                    key = str(key)
+                    if scoped_keys is None or key in scoped_keys:
+                        overrides.setdefault(key, dataset_override)
+
+        if overrides:
+            values = np.array(
+                [overrides.get(str(k), default_smpl_y_up) for k in self._motion_data_keys],
+                dtype=np.bool_,
+            )
+            logger.info(
+                "SMPL y-up convention overrides loaded for "
+                f"{len(overrides)} motions (default={default_smpl_y_up}, "
+                f"true={int(values.sum())}, false={int((~values).sum())})"
+            )
+        return overrides
+
+    def _load_motion_sampling_weights(self):
+        """Load optional per-motion sampling weights for mixed-domain finetuning."""
+        sampling_cfg = self.m_cfg.get("motion_sampling", {}) or {}
+        default_weight = float(sampling_cfg.get("default_weight", 1.0))
+        weights = np.full(self._num_unique_motions, default_weight, dtype=np.float64)
+        configured = False
+
+        def apply_weight_by_motion(weight_by_motion):
+            nonlocal configured
+            if not isinstance(weight_by_motion, dict):
+                return
+            key_to_idx = {str(key): idx for idx, key in enumerate(self._motion_data_keys)}
+            for key, weight in weight_by_motion.items():
+                idx = key_to_idx.get(str(key))
+                if idx is None:
+                    continue
+                weights[idx] = float(weight)
+                configured = True
+
+        def apply_weight_regex(weight_regex):
+            nonlocal configured
+            if not weight_regex:
+                return
+            for item in weight_regex:
+                if not isinstance(item, dict):
+                    continue
+                pattern = item.get("pattern")
+                if pattern is None:
+                    continue
+                regex = re.compile(str(pattern))
+                weight = float(item.get("weight", default_weight))
+                matched = False
+                for idx, key in enumerate(self._motion_data_keys):
+                    if regex.fullmatch(str(key)):
+                        weights[idx] = weight
+                        matched = True
+                configured = configured or matched
+
+        metadata_files = []
+        explicit_file = sampling_cfg.get("weights_file", None) or self.m_cfg.get(
+            "motion_sampling_weights_file", None
+        )
+        if explicit_file is not None:
+            metadata_files.append(Path(explicit_file))
+        metadata_files.extend(self._motion_metadata_candidates(self.m_cfg.motion_file))
+
+        for candidate in metadata_files:
+            if not candidate.exists():
+                continue
+            try:
+                metadata = json.loads(candidate.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Could not read motion sampling metadata {candidate}: {exc}")
+                continue
+            motion_sampling = metadata.get("motion_sampling", metadata)
+            if "default_weight" in motion_sampling:
+                weights[:] = float(motion_sampling["default_weight"])
+                configured = True
+            apply_weight_regex(motion_sampling.get("weight_regex"))
+            apply_weight_by_motion(motion_sampling.get("weight_by_motion"))
+            apply_weight_by_motion(motion_sampling.get("sampling_weight_by_motion"))
+            if configured:
+                logger.info(f"Loaded motion sampling weights from {candidate}")
+
+        apply_weight_regex(sampling_cfg.get("weight_regex"))
+        apply_weight_by_motion(sampling_cfg.get("weight_by_motion"))
+        apply_weight_by_motion(sampling_cfg.get("sampling_weight_by_motion"))
+
+        if not np.isfinite(weights).all() or (weights < 0).any() or weights.sum() <= 0:
+            raise ValueError("Invalid motion sampling weights: weights must be finite, nonnegative, and sum positive")
+
+        tensor_weights = torch.tensor(weights, dtype=torch.float32, device=self._device)
+        tensor_weights = tensor_weights / tensor_weights.sum()
+        positive = int((weights > 0).sum())
+        if configured:
+            min_weight = float(weights[weights > 0].min()) if positive else 0.0
+            logger.info(
+                "Motion sampling weights active: "
+                f"motions={len(weights)}, positive={positive}, "
+                f"min_positive={min_weight:.6g}, max={float(weights.max()):.6g}"
+            )
+        return tensor_weights, configured
+
+    @staticmethod
+    def _motion_keys_under_path(path):
+        if path is None or path in ("dummy", "zeros"):
+            return None
+        path = Path(path)
+        if path.is_file():
+            if path.suffix == ".pkl":
+                return {path.stem}
+            return None
+        if not path.is_dir():
+            return None
+        return {
+            file_path.stem
+            for file_path in path.rglob("*.pkl")
+            if file_path.name != "metadata.pkl"
+        }
+
     def __init__(self, motion_lib_cfg, num_envs, device):
         self.m_cfg = motion_lib_cfg
         self.motion_fps_scale = self.m_cfg.get("motion_fps_scale", 1.0)
@@ -253,6 +500,31 @@ class MotionLibBase:
                 # Generate dummy zero SMPL data so SMPL observation terms work
                 # without needing to null them out in the config.
                 self.smpl_data = [None] * len(self._motion_data_keys)
+            elif isinstance(smpl_motion_file, (list, tuple)):
+                smpl_paths = {}
+                smpl_dict_data = {}
+                for one_smpl_file in smpl_motion_file:
+                    if one_smpl_file in ("dummy", "zeros") or not osp.exists(one_smpl_file):
+                        continue
+                    if osp.isfile(one_smpl_file):
+                        loaded_smpl = joblib.load(one_smpl_file)
+                        if isinstance(loaded_smpl, dict):
+                            smpl_dict_data.update(loaded_smpl)
+                    else:
+                        for smpl_path in glob.glob(
+                            osp.join(one_smpl_file, "**", "*.pkl"), recursive=True
+                        ):
+                            if not smpl_path.endswith("metadata.pkl"):
+                                smpl_paths[osp.splitext(osp.basename(smpl_path))[0]] = smpl_path
+                self.smpl_data_keys = set(smpl_paths) | set(smpl_dict_data)
+                self.smpl_data = []
+                for key in self._motion_data_keys:
+                    if key in smpl_dict_data:
+                        self.smpl_data.append(smpl_dict_data[key])
+                    elif key in smpl_paths:
+                        self.smpl_data.append({"seq": key, "path": smpl_paths[key]})
+                    else:
+                        self.smpl_data.append(None)
             elif osp.exists(smpl_motion_file):
                 if osp.isfile(smpl_motion_file):
                     self.smpl_data = joblib.load(smpl_motion_file)
@@ -277,7 +549,24 @@ class MotionLibBase:
             else:
                 self.smpl_data = [None] * len(self._motion_data_keys)
 
-        self.smpl_y_up = motion_lib_cfg.get("smpl_y_up", False)
+        self.default_smpl_y_up = bool(motion_lib_cfg.get("smpl_y_up", False))
+        self._smpl_y_up_overrides = self._load_smpl_y_up_metadata(
+            smpl_motion_file, self.default_smpl_y_up
+        )
+        smpl_y_up_values = [
+            self._smpl_y_up_overrides.get(str(k), self.default_smpl_y_up)
+            for k in self._motion_data_keys
+        ]
+        self._motion_smpl_y_up = torch.tensor(
+            smpl_y_up_values, dtype=torch.bool, device=self._device
+        )
+        self.motion_smpl_y_up = self._motion_smpl_y_up
+        # Backward-compatible aggregate flag; command code should use get_smpl_y_up().
+        self.smpl_y_up = (
+            bool(self._motion_smpl_y_up.all().item())
+            if smpl_y_up_values
+            else self.default_smpl_y_up
+        )
 
         # SOMA skeleton data loading (parallel to SMPL)
         self.soma_data = None
@@ -362,7 +651,60 @@ class MotionLibBase:
         self.wrist_mujoco_dof_indices = [19, 20, 21, 26, 27, 28]
 
     def load_data(self, motion_file):
-        if osp.isfile(motion_file):
+        if isinstance(motion_file, (list, tuple)):
+            self.mode = MotionlibMode.directory
+            self._motion_data_load = {}
+            metadata_files = []
+            for one_motion_file in motion_file:
+                assert osp.isdir(one_motion_file), (
+                    "List-valued motion_file currently expects directories, got: "
+                    f"{one_motion_file}"
+                )
+                if self.debug:
+                    paths = {}
+                else:
+                    paths = {
+                        osp.splitext(osp.basename(f))[0]: {"path": f}
+                        for f in glob.glob(osp.join(one_motion_file, "**", "*.pkl"), recursive=True)
+                        if not f.endswith("metadata.pkl")
+                    }
+                duplicate_keys = set(paths) & set(self._motion_data_load)
+                if duplicate_keys:
+                    sample = ", ".join(sorted(duplicate_keys)[:10])
+                    raise RuntimeError(
+                        f"Duplicate motion keys across motion_file roots: {sample}"
+                    )
+                self._motion_data_load.update(paths)
+
+                direct_metadata = osp.join(one_motion_file, "metadata.pkl")
+                if osp.exists(direct_metadata):
+                    metadata_files.append((one_motion_file, direct_metadata))
+                all_sub_dirs = os.listdir(one_motion_file)
+                if self.debug:
+                    all_sub_dirs = all_sub_dirs[:1]
+                for sub_dir in all_sub_dirs:
+                    sub_dir_path = osp.join(one_motion_file, sub_dir)
+                    if osp.isdir(sub_dir_path):
+                        sub_meta = osp.join(sub_dir_path, "metadata.pkl")
+                        if osp.exists(sub_meta):
+                            metadata_files.append((sub_dir_path, sub_meta))
+
+            for sub_dir_path, metadata_file in metadata_files:
+                metadata = joblib.load(metadata_file)
+                if self.debug:
+                    metadata = {
+                        k: v
+                        for k, v in list(metadata.items())[:5]
+                        if osp.exists(f"{sub_dir_path}/{k}.pkl")
+                    }
+                for k, v in metadata.items():
+                    if self.debug:
+                        self._motion_data_load[k] = {"path": f"{sub_dir_path}/{k}.pkl"}
+                    if k in self._motion_data_load:
+                        self._motion_data_load[k].update(v)
+
+            print(f"Loaded {len(self._motion_data_load)} motion files")  # noqa: T201
+        elif osp.isfile(motion_file):
             self.mode = MotionlibMode.file
             self._motion_data_load = joblib.load(motion_file)
         else:
@@ -484,9 +826,27 @@ class MotionLibBase:
         self._termination_history = torch.zeros(self._num_unique_motions).to(self._device)
         self._success_rate = torch.zeros(self._num_unique_motions).to(self._device)
         self._sampling_history = torch.zeros(self._num_unique_motions).to(self._device)
-        self._sampling_prob = (
-            torch.ones(self._num_unique_motions).to(self._device) / self._num_unique_motions
-        )  # For use in sampling batches
+        (
+            self._motion_sampling_weights,
+            self._motion_sampling_weights_configured,
+        ) = self._load_motion_sampling_weights()
+        self._sampling_prob = self._motion_sampling_weights.clone()  # For use in sampling batches
+
+    def _update_sampling_batch_prob(self):
+        if self._curr_motion_ids is None or len(self._curr_motion_ids) == 0:
+            return
+        if self.m_cfg.get(
+            "uniform_loaded_sampling_prob", self._motion_sampling_weights_configured
+        ):
+            self._sampling_batch_prob = torch.ones(
+                len(self._curr_motion_ids), device=self._device, dtype=torch.float32
+            )
+            self._sampling_batch_prob = self._sampling_batch_prob / self._sampling_batch_prob.sum()
+        else:
+            self._sampling_batch_prob = (
+                self._sampling_prob[self._curr_motion_ids]
+                / self._sampling_prob[self._curr_motion_ids].sum()
+            )
 
     def update_soft_sampling_weight(self, failed_keys):
         # sampling weight based on evaluation, only "mostly" trained on "failed" sequences. Auto PMCP.
@@ -510,9 +870,7 @@ class MotionLibBase:
             )
         else:
             all_keys = self._motion_data_keys.tolist()
-            self._sampling_prob = (
-                torch.ones(self._num_unique_motions).to(self._device) / self._num_unique_motions
-            )  # For use in sampling batches
+            self._sampling_prob = self._motion_sampling_weights.clone()
 
     def update_sampling_prob(self, termination_history):
         if (
@@ -523,10 +881,7 @@ class MotionLibBase:
             if self._sampling_prob[self._curr_motion_ids].sum() == 0:
                 self._sampling_prob[self._curr_motion_ids] += 1e-6
                 self._sampling_prob[:] = self._sampling_prob[:] / self._sampling_prob[:].sum()
-            self._sampling_batch_prob = (
-                self._sampling_prob[self._curr_motion_ids]
-                / self._sampling_prob[self._curr_motion_ids].sum()
-            )
+            self._update_sampling_batch_prob()
             self._termination_history = termination_history
             return True
         else:
@@ -634,6 +989,13 @@ class MotionLibBase:
     def get_smpl_transl(self, motion_ids, motion_steps):
         length_starts = self.length_starts[motion_ids]
         return self._motion_smpl_transl[motion_steps + length_starts]
+
+    def get_smpl_y_up(self, motion_ids):
+        if hasattr(self, "motion_smpl_y_up"):
+            return self.motion_smpl_y_up[motion_ids]
+        if hasattr(self, "_motion_smpl_y_up"):
+            return self._motion_smpl_y_up[motion_ids]
+        return torch.full_like(motion_ids, bool(self.default_smpl_y_up), dtype=torch.bool)
 
     @staticmethod
     def _resample_soma_tensor(data, fps_source, fps_target):
@@ -1078,15 +1440,19 @@ class MotionLibBase:
 
         # sample_idxes = torch.tensor([self._motion_data_keys.tolist().index("0-KIT_8_WalkInClockwiseCircle04_poses")]).to(self._device)  # noqa: E501
         self._curr_motion_ids = sample_idxes
+        if hasattr(self, "_motion_smpl_y_up"):
+            self.motion_smpl_y_up = self._motion_smpl_y_up[sample_idxes]
+            self.smpl_y_up = (
+                bool(self.motion_smpl_y_up.all().item())
+                if self.motion_smpl_y_up.numel()
+                else self.default_smpl_y_up
+            )
         self.curr_motion_keys = (
             [self._motion_data_keys[sample_idxes.cpu()]]
             if sample_idxes.numel() == 1
             else self._motion_data_keys[sample_idxes.cpu()].tolist()
         )
-        self._sampling_batch_prob = (
-            self._sampling_prob[self._curr_motion_ids]
-            / self._sampling_prob[self._curr_motion_ids].sum()
-        )
+        self._update_sampling_batch_prob()
 
         logger.info(f"Loading {num_motion_to_load} motions...")
         logger.info(f"Sampling motion: {sample_idxes[:10]}, ....")
@@ -1624,6 +1990,59 @@ class MotionLibBase:
             self.body_lin_vel_w_full = self.body_lin_vel_w
             self.body_ang_vel_w_full = self.body_ang_vel_w
             self.num_bodies_full = self.body_pos_w.shape[2]
+
+        self._warn_if_smpl_root_orientation_mismatch()
+
+    def _warn_if_smpl_root_orientation_mismatch(self):
+        if not self.m_cfg.get("warn_smpl_orientation_mismatch", True):
+            return
+        if self.smpl_data is None or not hasattr(self, "_motion_smpl_poses"):
+            return
+        if not hasattr(self, "motion_has_smpl") or not bool(self.motion_has_smpl.any().item()):
+            return
+
+        max_motions = int(self.m_cfg.get("smpl_orientation_check_num_motions", 5))
+        threshold_deg = float(self.m_cfg.get("smpl_orientation_warn_threshold_deg", 30.0))
+        check_motion_ids = [
+            i
+            for i in range(min(self.num_motions(), max_motions))
+            if bool(self.motion_has_smpl[i].item())
+        ]
+        if not check_motion_ids:
+            return
+
+        motion_ids = torch.tensor(check_motion_ids, dtype=torch.long, device=self._device)
+        starts = self.length_starts[motion_ids].long()
+        smpl_root_quat = torch_transform.angle_axis_to_quaternion(
+            self._motion_smpl_poses[starts, :3]
+        ).view(-1, 4)
+        y_up_flags = self.get_smpl_y_up(motion_ids).view(-1)
+        if y_up_flags.any():
+            converted = rotations.smpl_root_ytoz_up(smpl_root_quat)
+            smpl_root_quat = torch.where(y_up_flags[:, None], converted, smpl_root_quat)
+        smpl_root_quat = rotations.remove_smpl_base_rot(smpl_root_quat, w_last=False)
+
+        robot_root_quat = self.body_quat_w[starts, 0]
+        robot_root_quat = robot_root_quat / robot_root_quat.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        smpl_root_quat = smpl_root_quat / smpl_root_quat.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        dots = torch.sum(robot_root_quat * smpl_root_quat, dim=-1).abs().clamp(max=1.0)
+        errors_deg = torch.rad2deg(2.0 * torch.arccos(dots)).detach().cpu().numpy()
+        median_error = float(np.median(errors_deg))
+        keys = [str(self.curr_motion_keys[i]) for i in check_motion_ids]
+        flags = [bool(v) for v in y_up_flags.detach().cpu().tolist()]
+        if median_error > threshold_deg:
+            logger.warning(
+                "SMPL root orientation check failed: median frame-0 robot-vs-SMPL error "
+                f"{median_error:.2f} deg > {threshold_deg:.2f} deg over {len(check_motion_ids)} "
+                f"motion(s). smpl_y_up flags={flags}, keys={keys}. The SMPL y-up convention "
+                "metadata or config flag is probably wrong."
+            )
+        else:
+            logger.info(
+                "SMPL root orientation check passed: median frame-0 robot-vs-SMPL error "
+                f"{median_error:.2f} deg over {len(check_motion_ids)} motion(s), "
+                f"smpl_y_up flags={flags}."
+            )
 
     def foot_detect(self, positions, vel_thres, height_thresh):
         fid_l = self.m_cfg.get("left_foot_body_idx", [6])
@@ -2732,6 +3151,8 @@ class MotionLibBase:
                 motion_sampling_probs[orig_motion_id] = self.adp_sampling_prob[
                     self.orig_motion_id_to_bins[orig_motion_id]
                 ].sum()
+            if getattr(self, "_motion_sampling_weights_configured", False):
+                motion_sampling_probs *= self._motion_sampling_weights
             self._sampling_prob = motion_sampling_probs / motion_sampling_probs.sum()
             return
 
@@ -2760,6 +3181,8 @@ class MotionLibBase:
             motion_sampling_probs[orig_motion_id] = self.adp_sampling_prob[
                 self.orig_motion_id_to_bins[orig_motion_id]
             ].sum()
+        if getattr(self, "_motion_sampling_weights_configured", False):
+            motion_sampling_probs *= self._motion_sampling_weights
 
         # Apply max_prob_per_motion constraint if configured
         if self.max_prob_per_motion_cfg is not None:

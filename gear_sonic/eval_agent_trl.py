@@ -219,16 +219,22 @@ def main(override_config: omegaconf.OmegaConf):
 
         args_cli, hydra_args = parser.parse_known_args()
         sys.argv = [sys.argv[0]] + hydra_args  # noqa: RUF005
+        args_cli.video = bool(config.get("video", False))
+        args_cli.video_length = int(config.get("video_length", 200))
+        args_cli.video_name = config.get("video_name", None)
         args_cli.num_envs = config.num_envs
         args_cli.seed = config.seed
         args_cli.env_spacing = env_config.config.env_spacing
         args_cli.output_dir = config.output_dir
         args_cli.enable_cameras = env_config.config.get(
             "render_results", False
-        ) or env_config.config.get("enable_cameras", False)
+        ) or env_config.config.get("enable_cameras", False) or args_cli.video
 
         args_cli.headless = config.headless
-        args_cli.multi_gpu = config.multi_gpu
+        # NOTE: do NOT set args_cli.multi_gpu. AppLauncher forwards it to Kit as
+        # --/renderer/multiGpu/enabled=<value>; on Blackwell + driver 580 + IsaacSim 5.1
+        # setting it to False (single-GPU eval) breaks Vulkan device enumeration.
+        # For distributed runs AppLauncher forces multi_gpu=False internally anyway.
         args_cli.distributed = config.multi_gpu
         args_cli.device = device
 
@@ -655,6 +661,14 @@ def main(override_config: omegaconf.OmegaConf):
 
                 for obs_key in obs_dict.keys():  # noqa: SIM118
                     obs_dict[obs_key] = obs_dict[obs_key].to(device)
+
+    if "env" in locals():
+        try:
+            close_target = env if hasattr(env, "close") else getattr(env, "env", None)
+            if close_target is not None and hasattr(close_target, "close"):
+                close_target.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Failed to close eval env cleanly: {exc}")
 
     if simulator_type == "IsaacSim":
         os._exit(0)

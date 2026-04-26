@@ -144,9 +144,33 @@ def create_manager_env(config, device, args_cli):
     env_instance_cfg.seed = config.seed
     env_instance_cfg.sim.device = device
     env_instance_cfg.config["headless"] = args_cli.headless
-    env = ManagerBasedRLEnv(
-        cfg=env_instance_cfg, render_mode="rgb_array" if not args_cli.headless else None
-    )
+    video_enabled = bool(getattr(args_cli, "video", False))
+    render_mode = "rgb_array" if (not args_cli.headless or video_enabled) else None
+    env = ManagerBasedRLEnv(cfg=env_instance_cfg, render_mode=render_mode)
+
+    if video_enabled:
+        import gymnasium as gym
+
+        # gymnasium >=1.0 removed Wrapper.__getattr__ forwarding, which breaks SONIC's
+        # ManagerEnvWrapper (it reads raw env attrs like .scene / .device directly).
+        # This tiny subclass restores forwarding so RecordVideo is transparent.
+        class _RecordVideoAttrForward(gym.wrappers.RecordVideo):
+            def __getattr__(self, name):
+                if name.startswith("_"):
+                    raise AttributeError(name)
+                return getattr(self.env, name)
+
+        video_root = Path(getattr(args_cli, "output_dir", None) or env_instance_cfg.config["experiment_dir"])
+        video_folder = video_root / "videos"
+        video_name = getattr(args_cli, "video_name", None) or "sonic_eval"
+        env = _RecordVideoAttrForward(
+            env,
+            video_folder=str(video_folder),
+            step_trigger=lambda step: step == 0,
+            video_length=int(getattr(args_cli, "video_length", 200)),
+            name_prefix=video_name,
+            disable_logger=True,
+        )
 
     env = ManagerEnvWrapper(env, env_instance_cfg.config)
     return env

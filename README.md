@@ -44,6 +44,7 @@ This is the codebase for the **GR00T Whole-Body Control (WBC)** projects. It hos
 - [VR Whole-Body Teleoperation](#vr-whole-body-teleoperation)
 - [Kinematic Planner](#kinematic-planner)
 - [SONIC Training](#sonic-training)
+- [Custom Motion Retargeting](#custom-motion-retargeting)
 - [TODOs](#todos)
 - [What's Included](#whats-included)
   - [Setup](#setup)
@@ -197,6 +198,72 @@ For the full guide including multi-node training, evaluation, ONNX export, and S
 📖 [Installation (Training)](https://nvlabs.github.io/GR00T-WholeBodyControl/getting_started/installation_training.html) |
 [Training Guide](https://nvlabs.github.io/GR00T-WholeBodyControl/user_guide/training.html)
 
+## Custom Motion Retargeting
+
+The canonical repo-contained pipeline for converting custom BVH clips into G1
+training/evaluation assets is:
+
+- [gear_sonic/scripts/retarget_bvh_folder_to_g1.py](gear_sonic/scripts/retarget_bvh_folder_to_g1.py)
+- [gear_sonic/scripts/pkl_to_grounded_csv.py](gear_sonic/scripts/pkl_to_grounded_csv.py)
+
+This replaces older ad hoc local wrappers. The key behavior is that **grounding
+is contact-aware and stance-aware**, not a single global z-offset. The retarget
+pipeline strips finger joints, retargets with GMR, writes the grounded root back
+into the robot PKL, exports the 30 fps CSV, and renders the MP4 from the same
+grounded motion so the data used for control and the data used for visualization
+stay aligned.
+
+### Requirements
+
+- Clone the [GMR](https://github.com/NVlabs/general_motion_retargeting) repo
+  next to this repo as `../GMR`, or set `GMR_ROOT=/path/to/GMR`.
+- Install MuJoCo/headless rendering dependencies in the environment you use for
+  retargeting. For headless MP4 generation we recommend `MUJOCO_GL=egl` and
+  `PYOPENGL_PLATFORM=egl`.
+
+### Example
+
+```bash
+cd /path/to/GR00T-WholeBodyControl
+
+export GMR_ROOT=/path/to/GMR
+export MUJOCO_GL=egl
+export PYOPENGL_PLATFORM=egl
+
+python gear_sonic/scripts/retarget_bvh_folder_to_g1.py \
+    --motions-dir /path/to/motions/force_tracker \
+    --output-dir /path/to/outputs_force_tracker \
+    --pattern 'take*_chr00.bvh' \
+    --format axis \
+    --robot unitree_g1 \
+    --human-height 1.85 \
+    --camera-lookat-z-offset 0.10 \
+    --grounding-passes 2 \
+    --force
+```
+
+### Output Layout
+
+For each take `<stem>`, the script writes:
+
+- `<output>/<stem>/<stem>.bvh`: copied original BVH
+- `<output>/<stem>/<stem>_clean.bvh`: finger-stripped BVH used for retargeting
+- `<output>/<stem>/<stem>.pkl`: grounded G1 motion PKL
+- `<output>/<stem>/<stem>.csv`: grounded 30 fps CSV for downstream control
+- `<output>/<stem>/<stem>_robot.mp4`: headless MuJoCo render of the grounded PKL
+- `<output>/<stem>/<stem>_report.json`: BVH cleaning report
+- `<output>/<stem>/<stem>_csv_report.json`: grounding/export report
+
+The batch manifest is saved as `<output>/retarget_manifest.json`.
+
+### Related Utilities
+
+- [gear_sonic/scripts/build_sonic_subset.py](gear_sonic/scripts/build_sonic_subset.py):
+  build matched robot/SMPL subsets with symlinks.
+- [gear_sonic/scripts/build_blanket_mixed_finetune_dataset.py](gear_sonic/scripts/build_blanket_mixed_finetune_dataset.py):
+  build mixed original+custom finetuning datasets with per-motion sampling metadata.
+- [gear_sonic/scripts/debug_single_motion_eval.py](gear_sonic/scripts/debug_single_motion_eval.py):
+  run single-motion SONIC eval with termination diagnostics.
 
 ## TODOs
 
