@@ -200,37 +200,37 @@ For the full guide including multi-node training, evaluation, ONNX export, and S
 
 ## Custom Motion Retargeting
 
-The canonical repo-contained pipeline for converting custom BVH clips into G1
-training/evaluation assets is:
+Custom BVH-to-G1 retargeting belongs to the upstream
+[GMR](https://github.com/YanjieZe/GMR) repository, not this SONIC/GR00T repo.
+The canonical upstream pipeline is:
 
-- [gear_sonic/scripts/retarget_bvh_folder_to_g1.py](gear_sonic/scripts/retarget_bvh_folder_to_g1.py)
-- [gear_sonic/scripts/pkl_to_grounded_csv.py](gear_sonic/scripts/pkl_to_grounded_csv.py)
+- `GMR/scripts/retarget_bvh_folder_to_g1.py`
+- `GMR/scripts/pkl_to_grounded_csv.py`
 
-This replaces older ad hoc local wrappers. The key behavior is that **grounding
-is contact-aware and stance-aware**, not a single global z-offset. The retarget
-pipeline strips finger joints, retargets with GMR, writes the grounded root back
-into the robot PKL, exports the 30 fps CSV, and renders the MP4 from the same
-grounded motion so the data used for control and the data used for visualization
-stay aligned.
+That GMR pipeline is the source of truth for:
+
+- finger stripping / cleaned BVH generation
+- G1 retargeting
+- contact-aware stance grounding
+- grounded 30 fps CSV export
+- grounded robot MP4 rendering
 
 ### Requirements
 
-- Clone the [GMR](https://github.com/NVlabs/general_motion_retargeting) repo
-  next to this repo as `../GMR`, or set `GMR_ROOT=/path/to/GMR`.
-- Install MuJoCo/headless rendering dependencies in the environment you use for
-  retargeting. For headless MP4 generation we recommend `MUJOCO_GL=egl` and
-  `PYOPENGL_PLATFORM=egl`.
+- Clone the [GMR](https://github.com/YanjieZe/GMR) repo and install its
+  dependencies in the environment you use for retargeting.
+- Install MuJoCo/headless rendering dependencies for GMR. For headless MP4
+  generation we recommend `MUJOCO_GL=egl` and `PYOPENGL_PLATFORM=egl`.
 
 ### Example
 
 ```bash
-cd /path/to/GR00T-WholeBodyControl
+cd /path/to/GMR
 
-export GMR_ROOT=/path/to/GMR
 export MUJOCO_GL=egl
 export PYOPENGL_PLATFORM=egl
 
-python gear_sonic/scripts/retarget_bvh_folder_to_g1.py \
+python scripts/retarget_bvh_folder_to_g1.py \
     --motions-dir /path/to/motions/force_tracker \
     --output-dir /path/to/outputs_force_tracker \
     --pattern 'take*_chr00.bvh' \
@@ -242,21 +242,10 @@ python gear_sonic/scripts/retarget_bvh_folder_to_g1.py \
     --force
 ```
 
-### Output Layout
+### Feeding Retargeted Motion Into SONIC
 
-For each take `<stem>`, the script writes:
-
-- `<output>/<stem>/<stem>.bvh`: copied original BVH
-- `<output>/<stem>/<stem>_clean.bvh`: finger-stripped BVH used for retargeting
-- `<output>/<stem>/<stem>.pkl`: grounded G1 motion PKL
-- `<output>/<stem>/<stem>.csv`: grounded 30 fps CSV for downstream control
-- `<output>/<stem>/<stem>_robot.mp4`: headless MuJoCo render of the grounded PKL
-- `<output>/<stem>/<stem>_report.json`: BVH cleaning report
-- `<output>/<stem>/<stem>_csv_report.json`: grounding/export report
-
-The batch manifest is saved as `<output>/retarget_manifest.json`.
-
-### Related Utilities
+Once GMR has produced grounded robot PKLs/CSVs/MP4s, this repo consumes those
+artifacts on the SONIC side. The main utilities here are:
 
 - [gear_sonic/scripts/build_sonic_subset.py](gear_sonic/scripts/build_sonic_subset.py):
   build matched robot/SMPL subsets with symlinks.
