@@ -1,0 +1,22 @@
+{
+  "model_encoder.onnx": {
+    "bytes": 50147154,
+    "sha256": "5dc8885140b0bd96dc830508a2e1963b1e9fca5689d103d126777563dd23fe52",
+    "inputs": [
+      "obs_dict"
+    ],
+    "outputs": [
+      "encoded_tokens"
+    ]
+  },
+  "model_decoder.onnx": {
+    "bytes": 40912188,
+    "sha256": "5ddaf542072a97a4fef7c1f099df52418f86f333ab2e61106cf6832c3d12bf81",
+    "inputs": [
+      "obs_dict"
+    ],
+    "outputs": [
+      "action"
+    ]
+  }
+}

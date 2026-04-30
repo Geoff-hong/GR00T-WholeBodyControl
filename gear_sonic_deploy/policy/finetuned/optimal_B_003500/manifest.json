@@ -1,0 +1,18 @@
+{
+  "label": "optimal_B_003500",
+  "source_checkpoint": "/home/chuye_hong/work/GR00T-WholeBodyControl/logs_rl/TRL_G1_Track/manager/universal_token/all_modes/sonic_release_blanket20_hardret20_long-20260426205438/model_step_003500.pt",
+  "source_checkpoint_step": "003500",
+  "exported_from": "/home/chuye_hong/work/GR00T-WholeBodyControl/logs_rl/TRL_G1_Track/manager/universal_token/all_modes/sonic_release_blanket20_hardret20_long-20260426205438/exported",
+  "deploy_prefix": "gear_sonic_deploy/policy/finetuned/optimal_B_003500/model",
+  "required_for_deploy": [
+    "model_encoder.onnx",
+    "model_decoder.onnx",
+    "observation_config.yaml"
+  ],
+  "diagnostic_exports": [
+    "model_g1.onnx",
+    "model_teleop.onnx",
+    "model_smpl.onnx"
+  ],
+  "notes": "deploy.sh expects --cp policy/finetuned/optimal_B_003500/model and will append _encoder.onnx and _decoder.onnx"
+}

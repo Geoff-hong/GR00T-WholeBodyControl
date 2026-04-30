@@ -1,0 +1,18 @@
+{
+  "label": "conservative_A_000500",
+  "source_checkpoint": "/home/chuye_hong/work/GR00T-WholeBodyControl/logs_rl/TRL_G1_Track/manager/universal_token/all_modes/sonic_release_blanket20_full80_long-20260426204541/model_step_000500.pt",
+  "source_checkpoint_step": "000500",
+  "exported_from": "/home/chuye_hong/work/GR00T-WholeBodyControl/logs_rl/TRL_G1_Track/manager/universal_token/all_modes/sonic_release_blanket20_full80_long-20260426204541/exported",
+  "deploy_prefix": "gear_sonic_deploy/policy/finetuned/conservative_A_000500/model",
+  "required_for_deploy": [
+    "model_encoder.onnx",
+    "model_decoder.onnx",
+    "observation_config.yaml"
+  ],
+  "diagnostic_exports": [
+    "model_g1.onnx",
+    "model_teleop.onnx",
+    "model_smpl.onnx"
+  ],
+  "notes": "deploy.sh expects --cp policy/finetuned/conservative_A_000500/model and will append _encoder.onnx and _decoder.onnx"
+}
