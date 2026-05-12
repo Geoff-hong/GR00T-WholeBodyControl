@@ -33,6 +33,13 @@ Each bundle contains:
 - `manifest.json`
 - `onnx_check_summary.json`
 
+Important deploy compatibility note: these finetuned encoder ONNX files have
+encoder input dimension 1751. Their bundle-local `observation_config.yaml`
+therefore disables `motion_root_z_position_10frame_step5` and
+`motion_root_z_position`. The official release encoder is 1762-D and keeps
+those two root-z observations enabled, so do not pair finetuned ONNX files with
+`policy/release/observation_config.yaml`.
+
 Local diagnostic exports also exist in each bundle:
 
 - `model_g1.onnx`

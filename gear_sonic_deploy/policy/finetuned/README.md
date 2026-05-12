@@ -20,6 +20,13 @@ Each deployable bundle contains:
 - `manifest.json`
 - `onnx_check_summary.json`
 
+Important: these finetuned encoder ONNX files have encoder input dimension
+1751, so their `observation_config.yaml` disables
+`motion_root_z_position_10frame_step5` and `motion_root_z_position`. The
+official release encoder is 1762-D and keeps those two root-z observations
+enabled; do not copy `policy/release/observation_config.yaml` over a finetuned
+bundle.
+
 The universal encoder/decoder pair is what deployment uses. It supports the
 PICO mode switch path through `encoder_mode_4` in `observation_config.yaml`:
 
